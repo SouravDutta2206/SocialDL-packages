@@ -1,0 +1,9 @@
+# Cloned upstream repo & container build artifacts
+termux-packages/
+ffmpeg/
+node/
+logs/
+*.log
+
+# Machine-specific post-build sync script
+smbmove.sh

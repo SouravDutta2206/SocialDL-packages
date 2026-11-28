@@ -1,0 +1,14 @@
+name: Build All (FFmpeg + Node.js)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  ffmpeg:
+    uses: ./.github/workflows/build-ffmpeg.yml
+
+  node:
+    uses: ./.github/workflows/build-node.yml

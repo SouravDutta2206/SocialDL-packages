@@ -1,0 +1,131 @@
+name: Build Node.js
+
+on:
+  workflow_call:
+  workflow_dispatch:
+    inputs:
+      abi:
+        description: 'Target ABI (all, or a single ABI)'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - arm64-v8a
+          - armeabi-v7a
+          - x86
+          - x86_64
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    steps:
+      - id: set-matrix
+        env:
+          SELECTED_ABI: ${{ inputs.abi || 'all' }}
+        run: |
+          case "$SELECTED_ABI" in
+            arm64-v8a)   M='[{"termux_arch":"aarch64","android_abi":"arm64-v8a"}]' ;;
+            armeabi-v7a) M='[{"termux_arch":"arm","android_abi":"armeabi-v7a"}]' ;;
+            x86)         M='[{"termux_arch":"i686","android_abi":"x86"}]' ;;
+            x86_64)      M='[{"termux_arch":"x86_64","android_abi":"x86_64"}]' ;;
+            *)           M='[{"termux_arch":"aarch64","android_abi":"arm64-v8a"},{"termux_arch":"arm","android_abi":"armeabi-v7a"},{"termux_arch":"i686","android_abi":"x86"},{"termux_arch":"x86_64","android_abi":"x86_64"}]' ;;
+          esac
+          echo "matrix=$M" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Free up runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost "${AGENT_TOOLSDIRECTORY:-/opt/hostedtoolcache}" || true
+          sudo docker image prune -af || true
+          df -h
+
+      - name: Clone termux-packages
+        run: git clone --depth 1 https://github.com/termux/termux-packages.git termux-packages
+
+      - name: Stage Node.js build script and apply host-side shell patch
+        run: |
+          cp -f scripts/build_node.sh termux-packages/build_node.sh
+          chmod +x termux-packages/build_node.sh
+          ( cd termux-packages && PREP_ONLY=1 ./build_node.sh )
+
+      - name: Build Node.js jniLibs (${{ matrix.android_abi }})
+        working-directory: termux-packages
+        env:
+          CI: 'true'
+        run: |
+          ./scripts/run-docker.sh ./build_node.sh "${{ matrix.termux_arch }}"
+
+      - name: Verify jniLibs output
+        run: |
+          OUT="termux-packages/output/node/jniLibs/${{ matrix.android_abi }}"
+          ls -lh "$OUT"
+          test -f "$OUT/libnode.so"
+          test -f "$OUT/libnode.zip.so"
+
+      - name: Upload jniLibs artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: node-${{ matrix.android_abi }}-jnilibs
+          path: termux-packages/output/node/jniLibs/${{ matrix.android_abi }}/*
+          retention-days: 30
+          compression-level: 0
+
+      - name: Job summary
+        run: |
+          OUT="termux-packages/output/node/jniLibs/${{ matrix.android_abi }}"
+          {
+            echo "### Node.js (${{ matrix.android_abi }})"
+            ls -lh "$OUT"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download built artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: node-*-jnilibs
+          path: dist
+
+      - name: Pack release assets and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          MANIFEST="$(find dist -name manifest.json | head -1)"
+          VER="$(python3 -c "import json; print(json.load(open('$MANIFEST'))['node_version'])" 2>/dev/null || echo 'latest')"
+          TAG="node-v${VER}"
+          mkdir -p release-assets
+          for dir in dist/node-*-jnilibs; do
+            [ -d "$dir" ] || continue
+            ABI="$(basename "$dir" | sed 's/^node-//; s/-jnilibs$//')"
+            ( cd "$dir" && zip -0 -q "$GITHUB_WORKSPACE/release-assets/node-${VER}-${ABI}-jniLibs.zip" * )
+          done
+          ( cd release-assets && sha256sum *.zip > SHA256SUMS.txt )
+          ls -lh release-assets
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "Node.js ${VER}" \
+              --notes "Node.js ${VER} Android jniLibs (stripped, 16 KB page-aligned, SONAME-isolated, child_process -> /system/bin/sh)."
+          fi

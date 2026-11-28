@@ -1,0 +1,136 @@
+name: Build FFmpeg (ffmpeg-socialdl)
+
+on:
+  workflow_call:
+  workflow_dispatch:
+    inputs:
+      abi:
+        description: 'Target ABI (all, or a single ABI)'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - arm64-v8a
+          - armeabi-v7a
+          - x86
+          - x86_64
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    steps:
+      - id: set-matrix
+        env:
+          SELECTED_ABI: ${{ inputs.abi || 'all' }}
+        run: |
+          case "$SELECTED_ABI" in
+            arm64-v8a)   M='[{"termux_arch":"aarch64","android_abi":"arm64-v8a"}]' ;;
+            armeabi-v7a) M='[{"termux_arch":"arm","android_abi":"armeabi-v7a"}]' ;;
+            x86)         M='[{"termux_arch":"i686","android_abi":"x86"}]' ;;
+            x86_64)      M='[{"termux_arch":"x86_64","android_abi":"x86_64"}]' ;;
+            *)           M='[{"termux_arch":"aarch64","android_abi":"arm64-v8a"},{"termux_arch":"arm","android_abi":"armeabi-v7a"},{"termux_arch":"i686","android_abi":"x86"},{"termux_arch":"x86_64","android_abi":"x86_64"}]' ;;
+          esac
+          echo "matrix=$M" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    outputs:
+      version: ${{ steps.stage.outputs.version }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Free up runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost "${AGENT_TOOLSDIRECTORY:-/opt/hostedtoolcache}" || true
+          sudo docker image prune -af || true
+          df -h
+
+      - name: Clone termux-packages
+        run: git clone --depth 1 https://github.com/termux/termux-packages.git termux-packages
+
+      - name: Stage FFmpeg recipe and build script
+        id: stage
+        run: |
+          cp -f scripts/build_ffmpeg.sh termux-packages/build_ffmpeg.sh
+          chmod +x termux-packages/build_ffmpeg.sh
+          chmod +x scripts/stage_ffmpeg_recipe.sh
+          VER="$(./scripts/stage_ffmpeg_recipe.sh termux-packages)"
+          echo "Resolved upstream FFmpeg version: $VER"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Build FFmpeg jniLibs (${{ matrix.android_abi }})
+        working-directory: termux-packages
+        env:
+          CI: 'true'
+        run: |
+          ./scripts/run-docker.sh env FFMPEG_PKG=ffmpeg-socialdl ./build_ffmpeg.sh "${{ matrix.termux_arch }}"
+
+      - name: Verify jniLibs output
+        run: |
+          OUT="termux-packages/output/ffmpeg/jniLibs/${{ matrix.android_abi }}"
+          ls -lh "$OUT"
+          test -f "$OUT/libffmpeg.so"
+          test -f "$OUT/libffmpeg.zip.so"
+
+      - name: Upload jniLibs artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ffmpeg-${{ matrix.android_abi }}-jnilibs
+          path: termux-packages/output/ffmpeg/jniLibs/${{ matrix.android_abi }}/*
+          retention-days: 30
+          compression-level: 0
+
+      - name: Job summary
+        run: |
+          OUT="termux-packages/output/ffmpeg/jniLibs/${{ matrix.android_abi }}"
+          {
+            echo "### FFmpeg ${{ steps.stage.outputs.version }} (${{ matrix.android_abi }})"
+            ls -lh "$OUT"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download built artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: ffmpeg-*-jnilibs
+          path: dist
+
+      - name: Pack release assets and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VER: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          TAG="ffmpeg-v${VER}"
+          mkdir -p release-assets
+          for dir in dist/ffmpeg-*-jnilibs; do
+            [ -d "$dir" ] || continue
+            ABI="$(basename "$dir" | sed 's/^ffmpeg-//; s/-jnilibs$//')"
+            ( cd "$dir" && zip -0 -q "$GITHUB_WORKSPACE/release-assets/ffmpeg-${VER}-${ABI}-jniLibs.zip" * )
+          done
+          ( cd release-assets && sha256sum *.zip > SHA256SUMS.txt )
+          ls -lh release-assets
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "FFmpeg ${VER}" \
+              --notes "FFmpeg ${VER} Android jniLibs (stripped, 16 KB page-aligned, SONAME-isolated)."
+          fi
