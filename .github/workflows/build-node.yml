@@ -108,6 +108,7 @@ jobs:
       - name: Pack release assets and publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           MANIFEST="$(find dist -name manifest.json | head -1)"
@@ -126,6 +127,7 @@ jobs:
             gh release upload "$TAG" release-assets/* --clobber
           else
             gh release create "$TAG" release-assets/* \
+              --target "${{ github.sha }}" \
               --title "Node.js ${VER}" \
               --notes "Node.js ${VER} Android jniLibs (stripped, 16 KB page-aligned, SONAME-isolated, child_process -> /system/bin/sh)."
           fi

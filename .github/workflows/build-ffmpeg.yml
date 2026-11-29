@@ -114,6 +114,7 @@ jobs:
       - name: Pack release assets and publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           VER: ${{ needs.build.outputs.version }}
         run: |
           set -euo pipefail
@@ -131,6 +132,7 @@ jobs:
             gh release upload "$TAG" release-assets/* --clobber
           else
             gh release create "$TAG" release-assets/* \
+              --target "${{ github.sha }}" \
               --title "FFmpeg ${VER}" \
               --notes "FFmpeg ${VER} Android jniLibs (stripped, 16 KB page-aligned, SONAME-isolated)."
           fi
