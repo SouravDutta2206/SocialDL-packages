@@ -111,7 +111,7 @@ tag_soname() { printf '%s_%s.so%s' "${1%%.so*}" "$2" "${1#*.so}"; }
 
 # isolate_libs <usr-dir> <tag> [regex of sonames to leave untouched]
 isolate_libs() {
-    local usr="$1" tag="$2" keep="${3:-}" lib="$1/lib" f soname new n base patched=0
+    local usr="$1" tag="$2" keep="${3:-}" lib="$1/lib" f soname new n base rpath patched=0 rpath_stripped=0
     local -A map=() renamed=() links=()
     local args=()
 
@@ -154,20 +154,26 @@ isolate_libs() {
         [ -e "$lib/$soname" ] || ln -s "${map[$soname]}" "$lib/$soname"
     done
 
-    # 3. rewrite DT_NEEDED in every ELF of the bundle (binaries, libs, python extensions, node addons, openssl modules)
+    # 3. rewrite DT_NEEDED and strip Termux DT_RPATH/DT_RUNPATH in every ELF of the bundle
+    #    (binaries, libs, python extensions, node addons, openssl modules)
     while IFS= read -r f; do
         is_elf "$f" || continue
         args=()
         while IFS= read -r n; do
             if [ -n "$n" ] && [ -n "${map[$n]:-}" ]; then args+=(--replace-needed "$n" "${map[$n]}"); fi
         done < <(patchelf --print-needed "$f" 2>/dev/null || true)
+        rpath="$(patchelf --print-rpath "$f" 2>/dev/null || true)"
+        if [ -n "$rpath" ]; then
+            args+=(--remove-rpath)
+            rpath_stripped=$((rpath_stripped + 1))
+        fi
         if [ "${#args[@]}" -gt 0 ]; then
             patchelf --page-size "$ELF_PAGE_SIZE" "${args[@]}" "$f"
             patched=$((patched + 1))
         fi
     done < <(find "$usr" -type f \( -path "$usr/bin/*" -o -name '*.so' -o -name '*.so.*' -o -name '*.node' \))
 
-    info "isolate: renamed ${#renamed[@]} libs to *_${tag}.so*, rewrote DT_NEEDED in $patched files"
+    info "isolate: renamed ${#renamed[@]} libs to *_${tag}.so*, patched $patched files (stripped RPATH/RUNPATH in $rpath_stripped)"
 }
 
 # Print one .deb per package (its highest version) from an arch output dir. Rebuilding for a newer
